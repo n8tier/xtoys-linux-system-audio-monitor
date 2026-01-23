@@ -1,0 +1,12 @@
+[package]
+name = "xtoys-slm"
+version = "0.1.0"
+edition = "2021"
+description = "XToys Sound Level Monitor for Linux"
+
+[dependencies]
+cpal = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rustfft = "6.2"
+byteorder = "1.5"
