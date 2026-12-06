@@ -1,7 +1,7 @@
 {
   "name": "app.xtoys.soundlevelmonitor",
   "description": "XToys Sound Level Monitor for Linux",
-  "path": "/home/YOUR_USERNAME/.local/bin/xtoys-slm",
+  "path": "/home/n8ttier/.local/bin/xtoys-slm",
   "type": "stdio",
   "allowed_origins": [
     "chrome-extension://hhddbheipffnedlmnefnkjeplkgbajij/"

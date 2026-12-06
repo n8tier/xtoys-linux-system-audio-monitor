@@ -1,13 +1,14 @@
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rustfft::{num_complex::Complex, FftPlanner};
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::fs::OpenOptions;
 
 fn log(msg: &str) {
     if let Ok(mut file) = OpenOptions::new()
@@ -20,17 +21,10 @@ fn log(msg: &str) {
 }
 
 const FFT_SIZE: usize = 2048;
-const SAMPLE_RATE: u32 = 44100;
+const AUTOCORR_FFT_SIZE: usize = FFT_SIZE * 2;
+const PREFERRED_SAMPLE_RATE: u32 = 44100;
 const UPDATE_INTERVAL_MS: u64 = 33; // ~30 Hz
-
-// Frequency band definitions (Hz)
-const SUBBASS: (f32, f32) = (20.0, 60.0);
-const BASS: (f32, f32) = (60.0, 250.0);
-const LOW_MIDRANGE: (f32, f32) = (250.0, 500.0);
-const MIDRANGE: (f32, f32) = (500.0, 2000.0);
-const UPPER_MIDRANGE: (f32, f32) = (2000.0, 4000.0);
-const PRESENCE: (f32, f32) = (4000.0, 6000.0);
-const BRILLIANCE: (f32, f32) = (6000.0, 20000.0);
+const RMS_NOISE_FLOOR: f32 = 0.005;
 
 // Incoming messages are parsed from raw JSON Value directly
 
@@ -64,17 +58,21 @@ struct ProcessInfo {
 
 /// Shared audio data between audio thread and main thread
 struct AudioData {
-    left_samples: Vec<f32>,
+    left_samples: VecDeque<f32>,
+    right_samples: VecDeque<f32>,
     left_peak: f32,
     right_peak: f32,
+    sample_rate: u32,
 }
 
 impl AudioData {
     fn new() -> Self {
         Self {
-            left_samples: Vec::with_capacity(FFT_SIZE),
+            left_samples: VecDeque::with_capacity(FFT_SIZE),
+            right_samples: VecDeque::with_capacity(FFT_SIZE),
             left_peak: 0.0,
             right_peak: 0.0,
+            sample_rate: PREFERRED_SAMPLE_RATE,
         }
     }
 }
@@ -127,69 +125,130 @@ fn send_message<T: Serialize>(message: &T) -> io::Result<()> {
     Ok(())
 }
 
-/// Calculate the FFT bin index for a given frequency
-fn freq_to_bin(freq: f32, sample_rate: f32, fft_size: usize) -> usize {
-    let bin = (freq * fft_size as f32 / sample_rate).round() as usize;
-    bin.min(fft_size / 2 - 1)
+/// Reusable FFT-accelerated autocorrelation pitch detector (matches XToys's autoCorrelate)
+struct FrequencyDetector {
+    fft_forward: Arc<dyn Fft<f32>>,
+    fft_inverse: Arc<dyn Fft<f32>>,
+    buffer: Vec<Complex<f32>>,
 }
 
-/// Calculate average magnitude for a frequency band
-fn band_magnitude(fft_output: &[Complex<f32>], low_hz: f32, high_hz: f32, sample_rate: f32, fft_size: usize) -> f32 {
-    let low_bin = freq_to_bin(low_hz, sample_rate, fft_size);
-    let high_bin = freq_to_bin(high_hz, sample_rate, fft_size);
-
-    if high_bin <= low_bin {
-        return 0.0;
+impl FrequencyDetector {
+    fn new() -> Self {
+        let mut planner = FftPlanner::new();
+        Self {
+            fft_forward: planner.plan_fft_forward(AUTOCORR_FFT_SIZE),
+            fft_inverse: planner.plan_fft_inverse(AUTOCORR_FFT_SIZE),
+            buffer: vec![Complex::new(0.0, 0.0); AUTOCORR_FFT_SIZE],
+        }
     }
 
-    let mut sum = 0.0;
-    for i in low_bin..=high_bin.min(fft_output.len() - 1) {
-        sum += fft_output[i].norm();
+    /// Estimate the dominant frequency (in Hz) of a single-channel audio window via autocorrelation.
+    /// Returns 0.0 for silence or when no valid pitch period can be determined.
+    fn detect_hz(&mut self, samples: &[f32], sample_rate: f32) -> f32 {
+        let len = samples.len().min(FFT_SIZE);
+        if len < 64 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return 0.0;
+        }
+        let samples = &samples[samples.len() - len..];
+
+        // Remove DC offset and compute RMS + peak
+        let mean = samples.iter().copied().sum::<f32>() / len as f32;
+        if !mean.is_finite() {
+            return 0.0;
+        }
+        let mut sum_sq = 0.0f32;
+        let mut peak = 0.0f32;
+        for &s in samples {
+            let v = s - mean;
+            sum_sq += v * v;
+            peak = peak.max(v.abs());
+        }
+        let rms = (sum_sq / len as f32).sqrt();
+        if !rms.is_finite() || rms < RMS_NOISE_FLOOR || peak <= 0.0 {
+            return 0.0;
+        }
+
+        // Trim edges to near zero-crossing (same technique as XToys's autoCorrelate)
+        let threshold = 0.2 * peak;
+        let mut r1 = 0usize;
+        for (i, &s) in samples.iter().enumerate().take(len / 2) {
+            if (s - mean).abs() < threshold {
+                r1 = i;
+                break;
+            }
+        }
+        let mut r2 = len - 1;
+        for i in 1..(len / 2) {
+            if (samples[len - i] - mean).abs() < threshold {
+                r2 = len - i;
+                break;
+            }
+        }
+        let (start, end) = if r2 > r1 + 16 { (r1, r2) } else { (0, len) };
+        let n = end - start;
+
+        // Compute linear autocorrelation via zero-padded FFT (zero circular wrap-around since n <= FFT_SIZE)
+        for (dst, &src) in self.buffer.iter_mut().zip(samples[start..end].iter()) {
+            *dst = Complex::new(src - mean, 0.0);
+        }
+        for dst in &mut self.buffer[n..] {
+            *dst = Complex::new(0.0, 0.0);
+        }
+
+        self.fft_forward.process(&mut self.buffer);
+        for c in &mut self.buffer {
+            *c = Complex::new(c.norm_sqr(), 0.0);
+        }
+        self.fft_inverse.process(&mut self.buffer);
+
+        // Skip the initial downward slope from lag 0
+        let mut d = 0usize;
+        while d + 1 < n && self.buffer[d].re > self.buffer[d + 1].re {
+            d += 1;
+        }
+        if d + 1 >= n {
+            return 0.0;
+        }
+
+        // Find the strongest positive autocorrelation peak after the first dip
+        let mut max_val = f32::NEG_INFINITY;
+        let mut max_pos = 0usize;
+        for i in d..n {
+            let v = self.buffer[i].re;
+            if v > max_val {
+                max_val = v;
+                max_pos = i;
+            }
+        }
+
+        if max_pos == 0 || max_val <= 0.0 {
+            return 0.0;
+        }
+
+        // Parabolic interpolation for sub-sample lag accuracy
+        let mut t0 = max_pos as f32;
+        if max_pos + 1 < n {
+            let x1 = self.buffer[max_pos - 1].re;
+            let x2 = self.buffer[max_pos].re;
+            let x3 = self.buffer[max_pos + 1].re;
+            let a = (x1 + x3 - 2.0 * x2) / 2.0;
+            let b = (x3 - x1) / 2.0;
+            if a.abs() > 1e-12 {
+                t0 -= b / (2.0 * a);
+            }
+        }
+
+        if !t0.is_finite() || t0 <= 0.0 {
+            return 0.0;
+        }
+
+        let freq = sample_rate / t0;
+        if freq.is_finite() && freq >= 0.0 && freq <= sample_rate / 2.0 {
+            freq
+        } else {
+            0.0
+        }
     }
-
-    sum / (high_bin - low_bin + 1) as f32
-}
-
-/// Compute frequency band magnitudes from samples
-fn compute_frequency_bands(samples: &[f32]) -> (f32, f32, f32, f32, f32, f32, f32) {
-    if samples.len() < FFT_SIZE {
-        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    }
-
-    // Prepare FFT input with Hann window
-    let mut input: Vec<Complex<f32>> = samples.iter()
-        .take(FFT_SIZE)
-        .enumerate()
-        .map(|(i, &s)| {
-            // Hann window
-            let window = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
-            Complex::new(s * window, 0.0)
-        })
-        .collect();
-
-    // Perform FFT
-    let mut planner = FftPlanner::new();
-    let fft = planner.plan_fft_forward(FFT_SIZE);
-    fft.process(&mut input);
-
-    // Normalize
-    let norm_factor = 2.0 / FFT_SIZE as f32;
-    for c in input.iter_mut() {
-        *c *= norm_factor;
-    }
-
-    // Calculate band magnitudes and convert to 0-100 scale
-    let scale = 200.0; // Scaling factor to get reasonable 0-100 values
-
-    let sb = (band_magnitude(&input, SUBBASS.0, SUBBASS.1, SAMPLE_RATE as f32, FFT_SIZE) * scale).min(100.0);
-    let ba = (band_magnitude(&input, BASS.0, BASS.1, SAMPLE_RATE as f32, FFT_SIZE) * scale).min(100.0);
-    let lmr = (band_magnitude(&input, LOW_MIDRANGE.0, LOW_MIDRANGE.1, SAMPLE_RATE as f32, FFT_SIZE) * scale).min(100.0);
-    let mr = (band_magnitude(&input, MIDRANGE.0, MIDRANGE.1, SAMPLE_RATE as f32, FFT_SIZE) * scale).min(100.0);
-    let umr = (band_magnitude(&input, UPPER_MIDRANGE.0, UPPER_MIDRANGE.1, SAMPLE_RATE as f32, FFT_SIZE) * scale).min(100.0);
-    let pr = (band_magnitude(&input, PRESENCE.0, PRESENCE.1, SAMPLE_RATE as f32, FFT_SIZE) * scale).min(100.0);
-    let br = (band_magnitude(&input, BRILLIANCE.0, BRILLIANCE.1, SAMPLE_RATE as f32, FFT_SIZE) * scale).min(100.0);
-
-    (sb, ba, lmr, mr, umr, pr, br)
 }
 
 /// Get list of available audio devices
@@ -277,6 +336,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Audio stream - initialized lazily when monitoring starts
     let mut stream: Option<cpal::Stream> = None;
+    let mut freq_detector = FrequencyDetector::new();
+    let mut left_buf: Vec<f32> = Vec::with_capacity(FFT_SIZE);
+    let mut right_buf: Vec<f32> = Vec::with_capacity(FFT_SIZE);
     let mut last_update = Instant::now();
     let mut running = true;
 
@@ -332,17 +394,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         if is_monitoring && last_update.elapsed() >= Duration::from_millis(UPDATE_INTERVAL_MS) {
-            let (left_peak, right_peak, samples) = {
+            let (left_peak, right_peak, sample_rate) = {
                 let mut st = state_main.lock().unwrap();
                 let lp = st.audio_data.left_peak;
                 let rp = st.audio_data.right_peak;
-                let samples = st.audio_data.left_samples.clone();
+                let sr = st.audio_data.sample_rate;
+
+                left_buf.clear();
+                left_buf.extend(st.audio_data.left_samples.iter().copied());
+                right_buf.clear();
+                right_buf.extend(st.audio_data.right_samples.iter().copied());
 
                 // Reset peaks for next interval
                 st.audio_data.left_peak = 0.0;
                 st.audio_data.right_peak = 0.0;
 
-                (lp, rp, samples)
+                (lp, rp, sr)
             };
 
             // Send peaks message wrapped in XToysMessage (scale to 0-100)
@@ -361,24 +428,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
 
-            // Send frequency bands message wrapped in XToysMessage
-            let (sb, ba, lmr, mr, umr, pr, br) = compute_frequency_bands(&samples);
-            let range_inner = serde_json::json!({
-                "type": "range",
-                "sb": sb,
-                "ba": ba,
-                "lmr": lmr,
-                "mr": mr,
-                "umr": umr,
-                "pr": pr,
-                "br": br,
+            // Send per-channel dominant frequency (Hz) wrapped in XToysMessage
+            let left_hz = freq_detector.detect_hz(&left_buf, sample_rate as f32);
+            let right_hz = freq_detector.detect_hz(&right_buf, sample_rate as f32);
+            let hz_inner = serde_json::json!({
+                "type": "hz",
+                "1": left_hz,
+                "2": right_hz,
             });
-            let range_msg = XToysMessage {
+            let hz_msg = XToysMessage {
                 event_name: "update".to_string(),
-                data: range_inner.to_string(),
+                data: hz_inner.to_string(),
             };
 
-            if send_message(&range_msg).is_err() {
+            if send_message(&hz_msg).is_err() {
                 running = false;
                 continue;
             }
@@ -401,28 +464,53 @@ fn initialize_audio(state: Arc<Mutex<AppState>>) -> Result<cpal::Stream, Box<dyn
     let device = host.default_input_device()
         .ok_or("No input device available")?;
 
-    // Try to get a config close to our desired sample rate
+    // Prefer F32 stereo (2ch), then mono (1ch), then fewest channels, matching PREFERRED_SAMPLE_RATE
     let supported_configs = device.supported_input_configs()?;
     let config = supported_configs
         .filter(|c| c.channels() >= 1)
         .max_by_key(|c| {
             let min_rate = c.min_sample_rate().0;
             let max_rate = c.max_sample_rate().0;
-            if SAMPLE_RATE >= min_rate && SAMPLE_RATE <= max_rate {
-                1000000
+            let rate_score = if PREFERRED_SAMPLE_RATE >= min_rate && PREFERRED_SAMPLE_RATE <= max_rate {
+                1_000_000i32
             } else {
-                1000000 - (SAMPLE_RATE as i32 - max_rate as i32).abs()
-            }
+                1_000_000i32 - (PREFERRED_SAMPLE_RATE as i32 - max_rate as i32).abs()
+            };
+            let channel_pref = match c.channels() {
+                2 => 2u8,
+                1 => 1u8,
+                _ => 0u8,
+            };
+            (
+                c.sample_format() == cpal::SampleFormat::F32,
+                channel_pref,
+                std::cmp::Reverse(c.channels()),
+                rate_score,
+            )
         })
         .ok_or("No suitable audio config")?;
 
-    let sample_rate = if SAMPLE_RATE >= config.min_sample_rate().0 && SAMPLE_RATE <= config.max_sample_rate().0 {
-        cpal::SampleRate(SAMPLE_RATE)
+    let sample_rate = if PREFERRED_SAMPLE_RATE >= config.min_sample_rate().0
+        && PREFERRED_SAMPLE_RATE <= config.max_sample_rate().0
+    {
+        cpal::SampleRate(PREFERRED_SAMPLE_RATE)
     } else {
         config.max_sample_rate()
     };
 
     let channels = config.channels();
+    let sample_format = config.sample_format();
+    let device_name = device.name().unwrap_or_else(|_| "unknown".to_string());
+    log(&format!(
+        "Selected audio device='{}' channels={} sample_rate={} format={:?}",
+        device_name, channels, sample_rate.0, sample_format
+    ));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.audio_data.sample_rate = sample_rate.0;
+    }
+
     let config = config.with_sample_rate(sample_rate).into();
 
     // Build audio stream
@@ -443,13 +531,14 @@ fn initialize_audio(state: Arc<Mutex<AppState>>) -> Result<cpal::Stream, Box<dyn
                 st.audio_data.left_peak = st.audio_data.left_peak.max(left.abs());
                 st.audio_data.right_peak = st.audio_data.right_peak.max(right.abs());
 
-                // Store samples for FFT (mono mix)
-                let mono = (left + right) / 2.0;
-                st.audio_data.left_samples.push(mono);
-
-                // Keep buffer at FFT_SIZE
-                if st.audio_data.left_samples.len() > FFT_SIZE * 2 {
-                    st.audio_data.left_samples.drain(0..FFT_SIZE);
+                // Keep sliding window of the most recent FFT_SIZE samples per channel
+                st.audio_data.left_samples.push_back(left);
+                if st.audio_data.left_samples.len() > FFT_SIZE {
+                    st.audio_data.left_samples.pop_front();
+                }
+                st.audio_data.right_samples.push_back(right);
+                if st.audio_data.right_samples.len() > FFT_SIZE {
+                    st.audio_data.right_samples.pop_front();
                 }
             }
         },
@@ -462,4 +551,58 @@ fn initialize_audio(state: Arc<Mutex<AppState>>) -> Result<cpal::Stream, Box<dyn
     stream.play()?;
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine_wave(freq_hz: f32, sample_rate: f32, len: usize, amplitude: f32, dc: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                dc + amplitude * (2.0 * std::f32::consts::PI * freq_hz * i as f32 / sample_rate).sin()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn detects_silence_as_zero() {
+        let mut det = FrequencyDetector::new();
+        let silence = vec![0.0f32; FFT_SIZE];
+        assert_eq!(det.detect_hz(&silence, 44100.0), 0.0);
+
+        let tiny_noise = sine_wave(440.0, 44100.0, FFT_SIZE, 0.001, 0.0);
+        assert_eq!(det.detect_hz(&tiny_noise, 44100.0), 0.0);
+    }
+
+    #[test]
+    fn detects_sine_frequencies_accurately() {
+        let mut det = FrequencyDetector::new();
+        for &sr in &[44100.0f32, 48000.0f32] {
+            for &target_hz in &[60.0f32, 100.0, 220.0, 440.0, 1000.0, 4000.0] {
+                let samples = sine_wave(target_hz, sr, FFT_SIZE, 0.5, 0.0);
+                let detected = det.detect_hz(&samples, sr);
+                let err = (detected - target_hz).abs();
+                assert!(
+                    err < target_hz * 0.02 + 1.0,
+                    "sr={sr} target={target_hz} detected={detected} err={err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detects_quiet_and_dc_offset_signals() {
+        let mut det = FrequencyDetector::new();
+        let samples = sine_wave(440.0, 44100.0, FFT_SIZE, 0.02, 0.35);
+        let detected = det.detect_hz(&samples, 44100.0);
+        assert!((detected - 440.0).abs() < 2.0, "detected={detected}");
+    }
+
+    #[test]
+    fn handles_short_and_non_finite_inputs() {
+        let mut det = FrequencyDetector::new();
+        assert_eq!(det.detect_hz(&[0.5; 10], 44100.0), 0.0);
+        assert_eq!(det.detect_hz(&[f32::NAN; FFT_SIZE], 44100.0), 0.0);
+    }
 }
